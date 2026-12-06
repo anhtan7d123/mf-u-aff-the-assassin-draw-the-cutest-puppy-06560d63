@@ -6,6 +6,7 @@ const WIDTH = 1024;
 const HEIGHT = 1024;
 
 type RGB = [number, number, number];
+type Vec2 = [number, number];
 
 // Deterministic PRNG (Mulberry32)
 function createRng(seed: number) {
@@ -36,15 +37,6 @@ function mixRGB(c1: RGB, c2: RGB, t: number): RGB {
   return [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
 }
 
-function mulRGB(c1: RGB, c2: RGB, t = 1): RGB {
-  return [
-    lerp(c1[0], c1[0] * c2[0], t),
-    lerp(c1[1], c1[1] * c2[1], t),
-    lerp(c1[2], c1[2] * c2[2], t),
-  ];
-}
-
-// Fast deterministic 2D hash & value noise for paper grain & watercolor blooms
 function hash2(ix: number, iy: number): number {
   let h = (ix * 374761393 + iy * 668265263) | 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177);
@@ -83,7 +75,7 @@ class WatercolorCanvas {
   readonly w: number;
   readonly h: number;
   readonly data: Float32Array;
-  readonly paper: Float32Array; // [0..1] cold-press paper height map
+  readonly paper: Float32Array;
 
   constructor(w: number, h: number) {
     this.w = w;
@@ -94,925 +86,706 @@ class WatercolorCanvas {
   }
 
   private initPaper() {
-    const basePaper: RGB = [0.978, 0.956, 0.916];
+    // Bright warm-white cold-press watercolor paper
+    const basePaper: RGB = [0.986, 0.976, 0.958];
     for (let y = 0; y < this.h; y++) {
       for (let x = 0; x < this.w; x++) {
-        // Cold-press cotton paper: gentle undulation + medium tooth + faint fiber weave
-        const macro = fbm(x * 0.008, y * 0.008, 2);
-        const tooth = fbm(x * 0.095 + 17.3, y * 0.095 + 31.7, 2);
-        const fiberH = valueNoise(x * 0.04, y * 0.28);
-        const fiberV = valueNoise(x * 0.28, y * 0.04);
-        const hVal = clamp(macro * 0.35 + tooth * 0.45 + (fiberH + fiberV) * 0.1, 0, 1);
-        this.paper[y * this.w + x] = hVal;
+        const idx = y * this.w + x;
+        const undulation = fbm(x * 0.008, y * 0.008, 2);
+        const tooth = fbm(x * 0.085, y * 0.085, 3);
+        const fine = valueNoise(x * 0.35, y * 0.35);
+        const hVal = clamp(0.25 * undulation + 0.5 * tooth + 0.25 * fine, 0, 1);
+        this.paper[idx] = hVal;
 
-        const shade = 0.972 + hVal * 0.028;
-        const idx = (y * this.w + x) * 3;
-        this.data[idx] = clamp(basePaper[0] * shade, 0, 1);
-        this.data[idx + 1] = clamp(basePaper[1] * shade, 0, 1);
-        this.data[idx + 2] = clamp(basePaper[2] * shade, 0, 1);
+        // Subtle cold-press paper shading (very bright, clean)
+        const shade = 0.978 + 0.024 * hVal;
+        const p3 = idx * 3;
+        this.data[p3] = clamp(basePaper[0] * shade, 0, 1);
+        this.data[p3 + 1] = clamp(basePaper[1] * shade, 0, 1);
+        this.data[p3 + 2] = clamp(basePaper[2] * shade, 0, 1);
       }
     }
   }
 
-  blendPixel(x: number, y: number, r: number, g: number, b: number, a: number) {
-    if (x < 0 || x >= this.w || y < 0 || y >= this.h || a <= 0.001) return;
-    const idx = (y * this.w + x) * 3;
-    const inv = 1 - a;
-    this.data[idx] = this.data[idx] * inv + r * a;
-    this.data[idx + 1] = this.data[idx + 1] * inv + g * a;
-    this.data[idx + 2] = this.data[idx + 2] * inv + b * a;
-  }
+  blendPixel(x: number, y: number, color: RGB, alpha: number, mode: 'normal' | 'multiply' = 'normal') {
+    if (x < 0 || x >= this.w || y < 0 || y >= this.h || alpha <= 0.001) return;
+    const idx = y * this.w + x;
+    const p3 = idx * 3;
+    const a = clamp(alpha, 0, 1);
+    const dr = this.data[p3];
+    const dg = this.data[p3 + 1];
+    const db = this.data[p3 + 2];
 
-  // Translucent watercolor glaze: blends pigment while letting paper tooth modulate density
-  glazePixel(x: number, y: number, r: number, g: number, b: number, a: number, granulate = 0.28) {
-    if (x < 0 || x >= this.w || y < 0 || y >= this.h || a <= 0.001) return;
-    const pIdx = y * this.w + x;
-    const valley = 1 - this.paper[pIdx]; // deeper in paper valleys
-    const effA = clamp(a * (1 - granulate * 0.35 + valley * granulate * 0.65), 0, 1);
-    const idx = pIdx * 3;
-    // Slight multiply + normal blend for authentic watercolor luminosity
-    const mr = this.data[idx] * lerp(1, r, 0.65);
-    const mg = this.data[idx + 1] * lerp(1, g, 0.65);
-    const mb = this.data[idx + 2] * lerp(1, b, 0.65);
-    const nr = lerp(mr, r, 0.55);
-    const ng = lerp(mg, g, 0.55);
-    const nb = lerp(mb, b, 0.55);
-    const inv = 1 - effA;
-    this.data[idx] = this.data[idx] * inv + nr * effA;
-    this.data[idx + 1] = this.data[idx + 1] * inv + ng * effA;
-    this.data[idx + 2] = this.data[idx + 2] * inv + nb * effA;
-  }
-
-  addPixel(x: number, y: number, r: number, g: number, b: number, a: number) {
-    if (x < 0 || x >= this.w || y < 0 || y >= this.h || a <= 0.001) return;
-    const idx = (y * this.w + x) * 3;
-    this.data[idx] = Math.min(1, this.data[idx] + r * a);
-    this.data[idx + 1] = Math.min(1, this.data[idx + 1] + g * a);
-    this.data[idx + 2] = Math.min(1, this.data[idx + 2] + b * a);
-  }
-
-  drawSoftCircle(cx: number, cy: number, radius: number, color: RGB, alpha: number, feather = 0.5, additive = false) {
-    const x0 = Math.max(0, Math.floor(cx - radius - 2));
-    const x1 = Math.min(this.w - 1, Math.ceil(cx + radius + 2));
-    const y0 = Math.max(0, Math.floor(cy - radius - 2));
-    const y1 = Math.min(this.h - 1, Math.ceil(cy + radius + 2));
-    const inner = radius * (1 - feather);
-    for (let y = y0; y <= y1; y++) {
-      const dy = y - cy;
-      for (let x = x0; x <= x1; x++) {
-        const dx = x - cx;
-        const d = Math.hypot(dx, dy);
-        if (d >= radius) continue;
-        const t = d <= inner ? 1 : 1 - smoothstep(inner, radius, d);
-        const a = alpha * t;
-        if (additive) this.addPixel(x, y, color[0], color[1], color[2], a);
-        else this.blendPixel(x, y, color[0], color[1], color[2], a);
-      }
+    if (mode === 'multiply') {
+      this.data[p3] = lerp(dr, dr * color[0], a);
+      this.data[p3 + 1] = lerp(dg, dg * color[1], a);
+      this.data[p3 + 2] = lerp(db, db * color[2], a);
+    } else {
+      this.data[p3] = lerp(dr, color[0], a);
+      this.data[p3 + 1] = lerp(dg, color[1], a);
+      this.data[p3 + 2] = lerp(db, color[2], a);
     }
   }
 
-  // Organic watercolor wash with perturbed boundary, wet-edge pigment bloom, and directional lighting
-  drawWatercolorWash(
+  // Soft watercolor wash blob with organic edge, wet-edge pigment ring, and paper granulation
+  washBlob(
     cx: number,
     cy: number,
     rx: number,
     ry: number,
-    angleRad: number,
-    baseColor: RGB,
-    lightColor: RGB,
-    shadowColor: RGB,
-    alpha = 0.85,
-    opts?: {
-      featherPx?: number;
-      wobbleAmp?: number;
-      wobbleFreq?: number;
-      seed?: number;
-      wetEdge?: number;
-      opaque?: boolean;
-      lightDir?: [number, number];
-    }
+    angle: number,
+    color: RGB,
+    alpha: number,
+    opts: { edgeRing?: number; noiseScale?: number; noiseAmp?: number; mode?: 'normal' | 'multiply'; seed?: number } = {}
   ) {
-    const featherPx = opts?.featherPx ?? 4.5;
-    const wobbleAmp = opts?.wobbleAmp ?? 0.055;
-    const wobbleFreq = opts?.wobbleFreq ?? 4;
-    const seed = opts?.seed ?? 1.7;
-    const wetEdge = opts?.wetEdge ?? 0.25;
-    const opaque = opts?.opaque ?? false;
-    const lightDir = opts?.lightDir ?? [-0.52, -0.72];
+    const edgeRing = opts.edgeRing ?? 0.25;
+    const noiseScale = opts.noiseScale ?? 0.025;
+    const noiseAmp = opts.noiseAmp ?? 0.22;
+    const mode = opts.mode ?? 'multiply';
+    const seed = opts.seed ?? 17;
 
-    const cosA = Math.cos(angleRad);
-    const sinA = Math.sin(angleRad);
-    const maxR = Math.hypot(rx, ry) * (1 + wobbleAmp * 1.4) + featherPx + 4;
+    const cosA = Math.cos(-angle);
+    const sinA = Math.sin(-angle);
+    const maxR = Math.max(rx, ry) * (1 + noiseAmp + 0.15);
     const x0 = Math.max(0, Math.floor(cx - maxR));
     const x1 = Math.min(this.w - 1, Math.ceil(cx + maxR));
     const y0 = Math.max(0, Math.floor(cy - maxR));
     const y1 = Math.min(this.h - 1, Math.ceil(cy + maxR));
-    const minAxis = Math.min(rx, ry);
-    const maxAxis = Math.max(rx, ry);
 
     for (let y = y0; y <= y1; y++) {
-      const dy = y - cy;
       for (let x = x0; x <= x1; x++) {
         const dx = x - cx;
-        const lx = dx * cosA + dy * sinA;
-        const ly = -dx * sinA + dy * cosA;
-        const nx = lx / rx;
-        const ny = ly / ry;
-        const rRaw = Math.hypot(nx, ny);
-        if (rRaw > 1.25 + wobbleAmp) continue;
+        const dy = y - cy;
+        const lx = dx * cosA - dy * sinA;
+        const ly = dx * sinA + dy * cosA;
+        const n = fbm((x + seed * 31) * noiseScale, (y + seed * 17) * noiseScale, 2) - 0.5;
+        const dist = Math.hypot(lx / rx, ly / ry) + n * noiseAmp;
+        if (dist > 1.08) continue;
 
-        const theta = Math.atan2(ny, nx);
-        const wob =
-          wobbleAmp *
-          (0.6 * Math.sin(theta * wobbleFreq + seed) +
-            0.4 * Math.cos(theta * (wobbleFreq + 3) - seed * 1.9));
-        const rNorm = rRaw / (1 + wob);
-        const edgeDist = (1 - rNorm) * minAxis;
-        if (edgeDist < -featherPx) continue;
-
-        const edgeAlpha = clamp(edgeDist / featherPx + 0.5, 0, 1);
-        if (edgeAlpha <= 0.001) continue;
-
-        const nz = Math.sqrt(Math.max(0, 1 - Math.min(1, rNorm * rNorm)));
-        const dot = (dx / maxAxis) * lightDir[0] + (dy / maxAxis) * lightDir[1] + nz * 0.42;
-        let col = baseColor;
-        if (dot > 0.12) {
-          col = mixRGB(baseColor, lightColor, clamp((dot - 0.12) / 0.85, 0, 1));
-        } else if (dot < -0.04) {
-          col = mixRGB(baseColor, shadowColor, clamp((-0.04 - dot) / 0.8, 0, 1));
-        }
-
-        // Watercolor backrun / wet-edge pigment ring
-        const rim = smoothstep(0.76, 0.97, rNorm) * (1 - smoothstep(0.97, 1.03, rNorm));
-        if (wetEdge > 0 && rim > 0) {
-          col = mixRGB(col, shadowColor, rim * wetEdge);
-        }
-
-        const a = alpha * edgeAlpha * (1 + rim * wetEdge * 0.25);
-        if (opaque) {
-          this.blendPixel(x, y, col[0], col[1], col[2], clamp(a, 0, 1));
-        } else {
-          this.glazePixel(x, y, col[0], col[1], col[2], clamp(a, 0, 1), 0.24);
-        }
+        const body = 1 - smoothstep(0.65, 1.04, dist);
+        const ring = Math.exp(-Math.pow((dist - 0.88) / 0.1, 2)) * edgeRing;
+        const tooth = 0.82 + 0.36 * this.paper[y * this.w + x];
+        const a = clamp(alpha * (body + ring) * tooth, 0, 1);
+        this.blendPixel(x, y, color, a, mode);
       }
     }
   }
 
-  // Crisp anti-aliased tapered Bezier stroke for fur strands and fine ink linework
-  drawTaperedCurve(
-    p0: [number, number],
-    p1: [number, number],
-    p2: [number, number],
-    w0: number,
-    w1: number,
-    col0: RGB,
-    col1: RGB,
+  // Smooth filled ellipse (for eyes, nose, highlights, polka dots)
+  fillEllipse(
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+    angle: number,
+    color: RGB,
     alpha: number,
-    samples = 16,
-    paperBreak = 0
+    softness = 1.2,
+    mode: 'normal' | 'multiply' = 'normal'
   ) {
-    const pad = Math.max(w0, w1) + 2;
-    const minX = Math.max(0, Math.floor(Math.min(p0[0], p1[0], p2[0]) - pad));
-    const maxX = Math.min(this.w - 1, Math.ceil(Math.max(p0[0], p1[0], p2[0]) + pad));
-    const minY = Math.max(0, Math.floor(Math.min(p0[1], p1[1], p2[1]) - pad));
-    const maxY = Math.min(this.h - 1, Math.ceil(Math.max(p0[1], p1[1], p2[1]) + pad));
-    if (minX > maxX || minY > maxY) return;
+    const cosA = Math.cos(-angle);
+    const sinA = Math.sin(-angle);
+    const maxR = Math.max(rx, ry) + softness + 2;
+    const x0 = Math.max(0, Math.floor(cx - maxR));
+    const x1 = Math.min(this.w - 1, Math.ceil(cx + maxR));
+    const y0 = Math.max(0, Math.floor(cy - maxR));
+    const y1 = Math.min(this.h - 1, Math.ceil(cy + maxR));
 
-    const ptsX = new Float32Array(samples + 1);
-    const ptsY = new Float32Array(samples + 1);
-    for (let i = 0; i <= samples; i++) {
-      const t = i / samples;
-      const it = 1 - t;
-      ptsX[i] = it * it * p0[0] + 2 * it * t * p1[0] + t * t * p2[0];
-      ptsY[i] = it * it * p0[1] + 2 * it * t * p1[1] + t * t * p2[1];
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const dx = x - cx;
+        const dy = y - cy;
+        const lx = dx * cosA - dy * sinA;
+        const ly = dx * sinA + dy * cosA;
+        const d = Math.hypot(lx / rx, ly / ry);
+        if (d > 1 + softness / Math.min(rx, ry)) continue;
+        const edge = 1 - smoothstep(1 - softness / Math.max(2, Math.min(rx, ry)), 1 + softness / Math.max(2, Math.min(rx, ry)), d);
+        this.blendPixel(x, y, color, alpha * edge, mode);
+      }
     }
+  }
 
-    for (let y = minY; y <= maxY; y++) {
-      for (let x = minX; x <= maxX; x++) {
-        let bestD2 = 1e9;
-        let bestT = 0;
-        for (let i = 0; i < samples; i++) {
-          const ax = ptsX[i];
-          const ay = ptsY[i];
-          const bx = ptsX[i + 1];
-          const by = ptsY[i + 1];
-          const abx = bx - ax;
-          const aby = by - ay;
-          const ab2 = abx * abx + aby * aby + 1e-6;
-          const proj = clamp(((x - ax) * abx + (y - ay) * aby) / ab2, 0, 1);
-          const cx = ax + abx * proj;
-          const cy = ay + aby * proj;
-          const d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-          if (d2 < bestD2) {
-            bestD2 = d2;
-            bestT = (i + proj) / samples;
-          }
+  // Filled polygon with anti-aliased edge and optional watercolor texture
+  fillPoly(
+    pts: Vec2[],
+    color: RGB,
+    alpha: number,
+    opts: { mode?: 'normal' | 'multiply'; paperGranulation?: number } = {}
+  ) {
+    if (pts.length < 3) return;
+    const mode = opts.mode ?? 'normal';
+    const gran = opts.paperGranulation ?? 0;
+    let minX = this.w, minY = this.h, maxX = 0, maxY = 0;
+    for (const [px, py] of pts) {
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    const x0 = Math.max(0, Math.floor(minX - 1));
+    const x1 = Math.min(this.w - 1, Math.ceil(maxX + 1));
+    const y0 = Math.max(0, Math.floor(minY - 1));
+    const y1 = Math.min(this.h - 1, Math.ceil(maxY + 1));
+
+    const n = pts.length;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        let inside = false;
+        for (let i = 0, j = n - 1; i < n; j = i++) {
+          const xi = pts[i][0], yi = pts[i][1];
+          const xj = pts[j][0], yj = pts[j][1];
+          const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi;
+          if (intersect) inside = !inside;
         }
-        const radius = lerp(w0, w1, bestT);
-        const d = Math.sqrt(bestD2);
-        if (d < radius + 1.0) {
-          let cov = clamp(radius + 0.55 - d, 0, 1);
-          if (paperBreak > 0) {
-            const pVal = this.paper[y * this.w + x];
-            cov *= clamp(1 - paperBreak * Math.max(0, pVal - 0.55) * 1.8, 0.25, 1);
-          }
-          // Soft fade at very start and tip
-          const tipFade = smoothstep(0, 0.08, bestT) * (1 - smoothstep(0.88, 1.0, bestT) * 0.45);
-          const col = mixRGB(col0, col1, bestT);
-          this.blendPixel(x, y, col[0], col[1], col[2], alpha * cov * tipFade);
+        if (!inside) continue;
+        const tooth = gran > 0 ? lerp(1, 0.78 + 0.44 * this.paper[y * this.w + x], gran) : 1;
+        this.blendPixel(x, y, color, alpha * tooth, mode);
+      }
+    }
+  }
+
+  // Tapered ink/fur stroke along a quadratic or cubic bezier
+  drawStroke(
+    pts: Vec2[],
+    wStart: number,
+    wEnd: number,
+    color: RGB,
+    alpha: number,
+    mode: 'normal' | 'multiply' = 'normal'
+  ) {
+    if (pts.length < 2) return;
+    let totalLen = 0;
+    for (let i = 1; i < pts.length; i++) {
+      totalLen += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    }
+    const steps = Math.max(4, Math.ceil(totalLen * 1.4));
+    let accLen = 0;
+    let segIdx = 0;
+    let segStartLen = 0;
+    let segLen = Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]) || 1;
+
+    for (let s = 0; s <= steps; s++) {
+      const targetLen = (s / steps) * totalLen;
+      while (segIdx < pts.length - 2 && accLen + segLen < targetLen) {
+        accLen += segLen;
+        segIdx++;
+        segStartLen = accLen;
+        segLen = Math.hypot(pts[segIdx + 1][0] - pts[segIdx][0], pts[segIdx + 1][1] - pts[segIdx][1]) || 1;
+      }
+      const localT = clamp((targetLen - segStartLen) / segLen, 0, 1);
+      const px = lerp(pts[segIdx][0], pts[segIdx + 1][0], localT);
+      const py = lerp(pts[segIdx][1], pts[segIdx + 1][1], localT);
+      const t = s / steps;
+      const r = lerp(wStart, wEnd, t) * 0.5;
+      const ix0 = Math.max(0, Math.floor(px - r - 1));
+      const ix1 = Math.min(this.w - 1, Math.ceil(px + r + 1));
+      const iy0 = Math.max(0, Math.floor(py - r - 1));
+      const iy1 = Math.min(this.h - 1, Math.ceil(py + r + 1));
+
+      for (let y = iy0; y <= iy1; y++) {
+        for (let x = ix0; x <= ix1; x++) {
+          const d = Math.hypot(x - px, y - py);
+          if (d > r + 1) continue;
+          const cov = 1 - smoothstep(Math.max(0, r - 0.8), r + 0.9, d);
+          this.blendPixel(x, y, color, alpha * cov, mode);
         }
       }
     }
   }
-}
 
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  toPNG(): Buffer {
+    const raw = Buffer.alloc((this.w * 3 + 1) * this.h);
+    for (let y = 0; y < this.h; y++) {
+      const rowStart = y * (this.w * 3 + 1);
+      raw[rowStart] = 0; // filter type 0
+      for (let x = 0; x < this.w; x++) {
+        const s = (y * this.w + x) * 3;
+        const d = rowStart + 1 + x * 3;
+        raw[d] = Math.round(clamp(this.data[s], 0, 1) * 255);
+        raw[d + 1] = Math.round(clamp(this.data[s + 1], 0, 1) * 255);
+        raw[d + 2] = Math.round(clamp(this.data[s + 2], 0, 1) * 255);
+      }
     }
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
 
-function crc32(buf: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    const compressed = zlib.deflateSync(raw, { level: 9 });
+    const chunks: Buffer[] = [];
+    chunks.push(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (buf: Buffer) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const makeChunk = (type: string, data: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const tBuf = Buffer.from(type, 'ascii');
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(crc32(Buffer.concat([tBuf, data])), 0);
+      return Buffer.concat([len, tBuf, data, crcBuf]);
+    };
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(this.w, 0);
+    ihdr.writeUInt32BE(this.h, 4);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+
+    chunks.push(makeChunk('IHDR', ihdr));
+    chunks.push(makeChunk('IDAT', compressed));
+    chunks.push(makeChunk('IEND', Buffer.alloc(0)));
+    return Buffer.concat(chunks);
   }
-  return (c ^ 0xffffffff) >>> 0;
 }
 
-function pngChunk(type: string, data: Uint8Array): Buffer {
-  const out = Buffer.allocUnsafe(12 + data.length);
-  out.writeUInt32BE(data.length, 0);
-  out.write(type, 4, 4, 'ascii');
-  Buffer.from(data).copy(out, 8);
-  const crc = crc32(out.subarray(4, 8 + data.length));
-  out.writeUInt32BE(crc, 8 + data.length);
+function quadBezier(p0: Vec2, p1: Vec2, p2: Vec2, steps = 18): Vec2[] {
+  const out: Vec2[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const u = 1 - t;
+    out.push([
+      u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+      u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1],
+    ]);
+  }
   return out;
 }
 
-function paethPredictor(a: number, b: number, c: number): number {
-  const p = a + b - c;
-  const pa = Math.abs(p - a);
-  const pb = Math.abs(p - b);
-  const pc = Math.abs(p - c);
-  if (pa <= pb && pa <= pc) return a;
-  if (pb <= pc) return b;
-  return c;
+function cubicBezier(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, steps = 22): Vec2[] {
+  const out: Vec2[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const u = 1 - t;
+    out.push([
+      u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0],
+      u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1],
+    ]);
+  }
+  return out;
 }
 
-function encodePngRGB(canvas: WatercolorCanvas): Buffer {
-  const { w, h, data } = canvas;
-  const rowBytes = w * 3;
-  const stride = 1 + rowBytes;
-  const raw = Buffer.allocUnsafe(stride * h);
-  let prevRow = new Uint8Array(rowBytes);
-  let currRow = new Uint8Array(rowBytes);
-
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const idx = (y * w + x) * 3;
-      currRow[x * 3] = Math.round(clamp(data[idx], 0, 1) * 255);
-      currRow[x * 3 + 1] = Math.round(clamp(data[idx + 1], 0, 1) * 255);
-      currRow[x * 3 + 2] = Math.round(clamp(data[idx + 2], 0, 1) * 255);
-    }
-
-    const rowOff = y * stride;
-    raw[rowOff] = 4; // Paeth filter for compact compression on textured watercolor
-    for (let i = 0; i < rowBytes; i++) {
-      const a = i >= 3 ? currRow[i - 3] : 0;
-      const b = prevRow[i];
-      const c = i >= 3 ? prevRow[i - 3] : 0;
-      raw[rowOff + 1 + i] = (currRow[i] - paethPredictor(a, b, c)) & 0xff;
-    }
-
-    const tmp = prevRow;
-    prevRow = currRow;
-    currRow = tmp;
-  }
-
-  const ihdr = Buffer.allocUnsafe(13);
-  ihdr.writeUInt32BE(w, 0);
-  ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
-  const idat = zlib.deflateSync(raw, { level: 9 });
-  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-
-  return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
+function rotatePt(p: Vec2, center: Vec2, angle: number): Vec2 {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const dx = p[0] - center[0];
+  const dy = p[1] - center[1];
+  return [center[0] + dx * c - dy * s, center[1] + dx * s + dy * c];
 }
 
-function drawCutePuppy(): WatercolorCanvas {
-  const c = new WatercolorCanvas(WIDTH, HEIGHT);
-  const rng = createRng(20261206);
+// Palette matching the warm storybook watercolor illustration
+const PAL = {
+  sepiaInk: [0.31, 0.21, 0.14] as RGB,
+  sepiaSoft: [0.44, 0.31, 0.21] as RGB,
+  creamFur: [0.97, 0.92, 0.83] as RGB,
+  apricotLight: [0.93, 0.81, 0.62] as RGB,
+  apricotMid: [0.85, 0.66, 0.43] as RGB,
+  caramelEar: [0.76, 0.51, 0.29] as RGB,
+  caramelDark: [0.58, 0.36, 0.19] as RGB,
+  washOchre: [0.91, 0.78, 0.55] as RGB,
+  washBlue: [0.74, 0.84, 0.89] as RGB,
+  bandanaRed: [0.84, 0.31, 0.17] as RGB,
+  bandanaDark: [0.64, 0.19, 0.10] as RGB,
+  bandanaHighlight: [0.93, 0.45, 0.28] as RGB,
+  tonguePink: [0.92, 0.52, 0.54] as RGB,
+  tongueDark: [0.75, 0.33, 0.36] as RGB,
+  wickerLight: [0.78, 0.64, 0.48] as RGB,
+  wickerMid: [0.62, 0.47, 0.32] as RGB,
+  wickerDark: [0.43, 0.31, 0.20] as RGB,
+  blanket: [0.86, 0.77, 0.67] as RGB,
+  blanketShade: [0.72, 0.61, 0.51] as RGB,
+  yarnTeal: [0.54, 0.77, 0.82] as RGB,
+  yarnDark: [0.33, 0.56, 0.63] as RGB,
+  yarnLight: [0.75, 0.90, 0.93] as RGB,
+  mapleOrange: [0.91, 0.43, 0.14] as RGB,
+  mapleDark: [0.74, 0.25, 0.08] as RGB,
+  leafGreen: [0.49, 0.62, 0.37] as RGB,
+  leafDark: [0.34, 0.46, 0.25] as RGB,
+  daisyYellow: [0.96, 0.78, 0.28] as RGB,
+  groundWash: [0.83, 0.76, 0.65] as RGB,
+};
 
-  // 1. Dreamy watercolor background washes (warm golden-hour sky + sunlit meadow)
-  const skyWash1: RGB = [0.81, 0.91, 0.96];
-  const skyWash2: RGB = [0.99, 0.93, 0.78];
-  const honeyGlow: RGB = [1.0, 0.95, 0.76];
-  const meadowLight: RGB = [0.76, 0.89, 0.56];
-  const meadowMid: RGB = [0.53, 0.76, 0.42];
-  const meadowDeep: RGB = [0.34, 0.56, 0.28];
+function drawBackgroundWashes(c: WatercolorCanvas, rng: () => number) {
+  // Soft golden-ochre wash on the left/behind puppy
+  c.washBlob(290, 560, 175, 160, -0.2, PAL.washOchre, 0.26, { edgeRing: 0.28, seed: 11 });
+  c.washBlob(220, 620, 115, 110, 0.3, PAL.washOchre, 0.20, { edgeRing: 0.24, seed: 23 });
+  c.washBlob(350, 440, 130, 110, 0.1, PAL.washOchre, 0.16, { edgeRing: 0.18, seed: 37 });
 
-  // Soft watercolor washes on the paper (preserving airy paper border glow)
-  c.drawWatercolorWash(512, 260, 490, 320, 0.05, skyWash1, honeyGlow, [0.71, 0.84, 0.93], 0.55, {
-    featherPx: 85,
-    wobbleAmp: 0.07,
-    seed: 1.2,
-  });
-  c.drawWatercolorWash(340, 220, 340, 250, -0.1, skyWash2, honeyGlow, [0.95, 0.86, 0.68], 0.52, {
-    featherPx: 75,
-    wobbleAmp: 0.08,
-    seed: 2.8,
-  });
-  c.drawWatercolorWash(760, 320, 280, 220, 0.2, [0.85, 0.93, 0.88], honeyGlow, skyWash1, 0.42, {
-    featherPx: 70,
-    wobbleAmp: 0.07,
-    seed: 4.1,
-  });
+  // Soft pale-blue & warm-grey-blue wash on the right behind puppy & basket
+  c.washBlob(730, 510, 155, 165, 0.25, PAL.washBlue, 0.28, { edgeRing: 0.26, seed: 41 });
+  c.washBlob(780, 610, 120, 120, -0.15, PAL.washOchre, 0.16, { edgeRing: 0.2, seed: 53 });
+  c.washBlob(690, 420, 95, 110, 0.4, PAL.washBlue, 0.20, { edgeRing: 0.22, seed: 67 });
 
-  // Meadow watercolor washes
-  c.drawWatercolorWash(512, 830, 560, 260, 0, meadowMid, meadowLight, meadowDeep, 0.72, {
-    featherPx: 65,
-    wobbleAmp: 0.06,
-    seed: 5.4,
-    wetEdge: 0.15,
-  });
-  c.drawWatercolorWash(230, 740, 260, 170, 0.15, meadowLight, [0.88, 0.94, 0.66], meadowMid, 0.48, {
-    featherPx: 55,
-    wobbleAmp: 0.08,
-    seed: 7.1,
-  });
-  c.drawWatercolorWash(820, 750, 270, 180, -0.15, meadowMid, meadowLight, meadowDeep, 0.48, {
-    featherPx: 55,
-    wobbleAmp: 0.08,
-    seed: 8.3,
-  });
+  // Ground watercolor wash under puppy, basket, and yarn
+  c.washBlob(490, 845, 360, 55, 0.01, PAL.groundWash, 0.34, { edgeRing: 0.28, noiseAmp: 0.28, seed: 79 });
+  c.washBlob(310, 840, 180, 40, -0.04, PAL.groundWash, 0.25, { edgeRing: 0.22, seed: 83 });
+  c.washBlob(710, 845, 190, 42, 0.03, PAL.groundWash, 0.25, { edgeRing: 0.22, seed: 97 });
 
-  // Soft sunlit bokeh/watercolor blooms in upper background
-  for (let i = 0; i < 20; i++) {
-    const bx = 90 + rng() * 844;
-    const by = 80 + rng() * 440;
-    const br = 24 + rng() * 58;
-    const col: RGB = rng() > 0.35 ? [1.0, 0.97, 0.86] : [0.89, 0.96, 0.9];
-    c.drawSoftCircle(bx, by, br, col, 0.1 + rng() * 0.1, 0.68, true);
+  // Delicate watercolor splatters around the aura
+  for (let i = 0; i < 42; i++) {
+    const angle = rng() * Math.PI * 2;
+    const dist = 230 + rng() * 170;
+    const sx = 500 + Math.cos(angle) * dist;
+    const sy = 480 + Math.sin(angle) * dist * 0.9;
+    if (sy > 840) continue;
+    const r = 1.5 + rng() * 4.5;
+    const col = rng() > 0.35 ? PAL.washOchre : PAL.washBlue;
+    c.fillEllipse(sx, sy, r, r * (0.8 + rng() * 0.4), rng() * 3, col, 0.28 + rng() * 0.25, 1.0, 'multiply');
   }
+}
 
-  // 2. Cozy sage-and-cream quilted picnic blanket under the puppy
-  const blanketCream: RGB = [0.98, 0.95, 0.88];
-  const blanketLight: RGB = [1.0, 0.99, 0.96];
-  const blanketShadow: RGB = [0.83, 0.79, 0.7];
-  const sageStripe: RGB = [0.68, 0.8, 0.68];
-
-  c.drawWatercolorWash(512, 845, 315, 92, -0.02, blanketCream, blanketLight, blanketShadow, 0.94, {
-    featherPx: 14,
-    wobbleAmp: 0.04,
-    wobbleFreq: 5,
-    seed: 9.2,
-    wetEdge: 0.22,
-    opaque: true,
-  });
-  // Soft woven sage stripes along the blanket
-  for (let s = -2; s <= 2; s++) {
-    const sx = 512 + s * 96;
-    c.drawTaperedCurve(
-      [sx - 40, 796],
-      [sx, 842],
-      [sx + 22, 902],
-      7.0,
-      9.0,
-      sageStripe,
-      [0.58, 0.72, 0.59],
-      0.32,
-      18,
-      0.35
-    );
+function drawDaisy(c: WatercolorCanvas, cx: number, cy: number, scale: number, isYellow: boolean, rot: number) {
+  const petalCount = isYellow ? 7 : 8;
+  for (let i = 0; i < petalCount; i++) {
+    const a = rot + (i / petalCount) * Math.PI * 2;
+    const px = cx + Math.cos(a) * 14 * scale;
+    const py = cy + Math.sin(a) * 14 * scale;
+    const petalCol: RGB = isYellow ? [0.97, 0.83, 0.42] : [0.99, 0.98, 0.96];
+    c.fillEllipse(px, py, 10 * scale, 5.2 * scale, a, petalCol, 0.92, 1.0, 'normal');
+    // Delicate sepia outline around petal
+    const tipX = cx + Math.cos(a) * 23 * scale;
+    const tipY = cy + Math.sin(a) * 23 * scale;
+    const perpX = -Math.sin(a) * 4.8 * scale;
+    const perpY = Math.cos(a) * 4.8 * scale;
+    const pStart: Vec2 = [cx + Math.cos(a) * 5 * scale + perpX * 0.5, cy + Math.sin(a) * 5 * scale + perpY * 0.5];
+    const pMid1: Vec2 = [px + perpX, py + perpY];
+    const pTip: Vec2 = [tipX, tipY];
+    const pMid2: Vec2 = [px - perpX, py - perpY];
+    const pEnd: Vec2 = [cx + Math.cos(a) * 5 * scale - perpX * 0.5, cy + Math.sin(a) * 5 * scale - perpY * 0.5];
+    c.drawStroke(quadBezier(pStart, pMid1, pTip, 10), 1.4 * scale, 1.1 * scale, PAL.sepiaSoft, 0.72, 'multiply');
+    c.drawStroke(quadBezier(pTip, pMid2, pEnd, 10), 1.1 * scale, 1.4 * scale, PAL.sepiaSoft, 0.72, 'multiply');
   }
-  // Subtle stitched hem following the blanket's lower contour
-  c.drawTaperedCurve([218, 862], [512, 926], [804, 856], 1.6, 1.6, [0.48, 0.37, 0.28], [0.48, 0.37, 0.28], 0.36, 36, 0.45);
+  c.fillEllipse(cx, cy, 6.2 * scale, 6.2 * scale, 0, PAL.daisyYellow, 0.96, 1.0, 'normal');
+  c.fillEllipse(cx - 1.5 * scale, cy - 1.5 * scale, 2.5 * scale, 2.5 * scale, 0, [1, 0.94, 0.65], 0.7, 1.0, 'normal');
+}
 
-  // Ground contact shadow under puppy & yarn ball
-  c.drawWatercolorWash(512, 840, 195, 48, 0, [0.54, 0.48, 0.39], [0.66, 0.6, 0.5], [0.4, 0.35, 0.28], 0.46, {
-    featherPx: 24,
-    wobbleAmp: 0.04,
-  });
-
-  // Puppy watercolor palette (warm golden apricot & cream)
-  const furBase: RGB = [0.91, 0.67, 0.39];
-  const furLight: RGB = [0.99, 0.86, 0.62];
-  const furShadow: RGB = [0.67, 0.42, 0.21];
-  const creamBase: RGB = [0.98, 0.94, 0.85];
-  const creamLight: RGB = [1.0, 0.99, 0.95];
-  const creamShadow: RGB = [0.83, 0.75, 0.62];
-  const earBase: RGB = [0.74, 0.45, 0.23];
-  const earLight: RGB = [0.9, 0.64, 0.36];
-  const earShadow: RGB = [0.46, 0.25, 0.12];
-  const inkSepia: RGB = [0.24, 0.14, 0.08];
-
-  // 3. Wagging fluffy tail peeking out on the right
-  c.drawWatercolorWash(690, 745, 72, 34, -0.58, furBase, furLight, furShadow, 0.94, {
-    featherPx: 8,
-    wobbleAmp: 0.08,
-    opaque: true,
-  });
-  c.drawWatercolorWash(740, 708, 38, 28, -0.45, creamBase, creamLight, creamShadow, 0.95, {
-    featherPx: 7,
-    wobbleAmp: 0.09,
-    opaque: true,
-  });
-  for (let i = 0; i < 85; i++) {
-    const t = rng();
-    const bx = lerp(655, 765, t) + (rng() - 0.5) * 28;
-    const by = lerp(765, 695, t) + (rng() - 0.5) * 26;
-    const ang = -0.55 + (rng() - 0.5) * 0.6;
-    const len = 16 + rng() * 18;
-    const col0 = t > 0.62 ? creamLight : furLight;
-    const col1 = t > 0.62 ? creamShadow : furShadow;
-    c.drawTaperedCurve([bx, by], [bx + Math.cos(ang) * len * 0.5, by + Math.sin(ang) * len * 0.5], [bx + Math.cos(ang) * len, by + Math.sin(ang) * len], 2.4, 0.4, col0, col1, 0.72, 10);
-  }
-
-  // 4. Sitting torso, haunches, chest & shoulders
-  c.drawWatercolorWash(392, 748, 98, 82, 0.24, furBase, furLight, furShadow, 0.96, {
-    featherPx: 9,
-    wobbleAmp: 0.05,
-    seed: 2.1,
-    opaque: true,
-  });
-  c.drawWatercolorWash(632, 748, 98, 82, -0.24, furBase, furLight, furShadow, 0.96, {
-    featherPx: 9,
-    wobbleAmp: 0.05,
-    seed: 3.7,
-    opaque: true,
-  });
-  c.drawWatercolorWash(512, 682, 152, 155, 0, furBase, furLight, furShadow, 0.98, {
-    featherPx: 10,
-    wobbleAmp: 0.04,
-    seed: 4.5,
-    opaque: true,
-  });
-  c.drawWatercolorWash(512, 566, 112, 86, 0, furBase, furLight, furShadow, 0.98, {
-    featherPx: 10,
-    wobbleAmp: 0.04,
-    opaque: true,
-  });
-  // Cream chest bib
-  c.drawWatercolorWash(512, 675, 96, 114, 0, creamBase, creamLight, creamShadow, 0.96, {
-    featherPx: 14,
-    wobbleAmp: 0.06,
-    seed: 6.2,
-    opaque: true,
-  });
-
-  // Plump front legs
-  c.drawWatercolorWash(424, 738, 44, 88, 0.08, furBase, furLight, furShadow, 0.98, {
-    featherPx: 8,
-    wobbleAmp: 0.04,
-    opaque: true,
-  });
-  c.drawWatercolorWash(600, 738, 44, 88, -0.08, furBase, furLight, furShadow, 0.98, {
-    featherPx: 8,
-    wobbleAmp: 0.04,
-    opaque: true,
-  });
-
-  // Soft silky fur strands across chest, shoulders, haunches & legs
-  for (let i = 0; i < 820; i++) {
-    const px = 315 + rng() * 394;
-    const py = 560 + rng() * 265;
-    const dx = (px - 512) / 195;
-    const dy = (py - 705) / 140;
-    if (dx * dx + dy * dy > 1.05) continue;
-    const inChest = Math.abs(px - 512) < 76 && py < 775;
-    const ang = Math.PI * 0.5 + (px - 512) * 0.0022 + (rng() - 0.5) * 0.26;
-    const len = 14 + rng() * 14;
-    const isLight = rng() > 0.38;
-    const col0 = inChest ? creamBase : isLight ? furBase : furShadow;
-    const col1 = inChest ? creamLight : isLight ? furLight : furBase;
-    const bend = (px - 512) * 0.015;
-    c.drawTaperedCurve(
-      [px, py],
-      [px + Math.cos(ang) * len * 0.5 + bend, py + Math.sin(ang) * len * 0.5],
-      [px + Math.cos(ang) * len, py + Math.sin(ang) * len],
-      2.4,
-      0.5,
-      col0,
-      col1,
-      0.38,
-      10
-    );
-  }
-
-  // Oversized cute puppy paws with sculpted toes & soft sepia ink creases
-  const drawPaw = (px: number, py: number, side: number) => {
-    c.drawWatercolorWash(px, py, 52, 32, side * 0.06, creamBase, creamLight, creamShadow, 0.98, {
-      featherPx: 5,
-      wobbleAmp: 0.03,
-      opaque: true,
-    });
-    c.drawWatercolorWash(px - 25, py + 6, 17, 15, 0.1, creamBase, creamLight, creamShadow, 0.98, { featherPx: 3, opaque: true });
-    c.drawWatercolorWash(px, py + 9, 18, 16, 0, creamBase, creamLight, creamShadow, 0.98, { featherPx: 3, opaque: true });
-    c.drawWatercolorWash(px + 25, py + 6, 17, 15, -0.1, creamBase, creamLight, creamShadow, 0.98, { featherPx: 3, opaque: true });
-    c.drawTaperedCurve([px - 14, py + 5], [px - 15, py + 13], [px - 12, py + 21], 1.5, 0.8, inkSepia, creamShadow, 0.58, 10);
-    c.drawTaperedCurve([px + 14, py + 5], [px + 15, py + 13], [px + 12, py + 21], 1.5, 0.8, inkSepia, creamShadow, 0.58, 10);
-    // Tiny paw fluff strands
-    for (let k = 0; k < 28; k++) {
-      const a = Math.PI + rng() * Math.PI;
-      const sx = px + Math.cos(a) * (34 + rng() * 14);
-      const sy = py + Math.sin(a) * (18 + rng() * 8);
-      const len = 8 + rng() * 8;
-      c.drawTaperedCurve([sx, sy], [sx + Math.cos(a) * len * 0.5, sy + Math.sin(a) * len * 0.5], [sx + Math.cos(a) * len, sy + Math.sin(a) * len], 1.8, 0.3, creamLight, creamShadow, 0.65, 8);
-    }
-  };
-  drawPaw(424, 826, 1);
-  drawPaw(600, 826, -1);
-
-  // 5. Charming coral-terracotta polka-dot bandana around the neck
-  const bandBase: RGB = [0.89, 0.32, 0.31];
-  const bandLight: RGB = [0.97, 0.54, 0.49];
-  const bandShadow: RGB = [0.64, 0.18, 0.19];
-
-  // Bandana triangle bib + neck wrap
-  for (let y = 550; y <= 658; y++) {
-    const t = (y - 550) / 108;
-    const halfW = lerp(92, 6, Math.pow(t, 0.85));
-    const yTop = 552 + 26 * (1 - t);
-    for (let x = Math.floor(512 - halfW); x <= Math.ceil(512 + halfW); x++) {
-      const nx = (x - 512) / Math.max(1, halfW);
-      if (y < yTop - 14 * (1 - nx * nx)) continue;
-      const fold = 0.08 * Math.sin(nx * 9.0 + t * 3.0);
-      const shade = clamp(0.5 - nx * 0.25 - t * 0.2 + fold, 0, 1);
-      let col = shade > 0.5 ? mixRGB(bandBase, bandLight, (shade - 0.5) * 2) : mixRGB(bandShadow, bandBase, shade * 2);
-      // Cream polka dots!
-      const gx = (x - 512) / 24;
-      const gy = (y - 555) / 22;
-      const cellX = Math.round(gx);
-      const cellY = Math.round(gy);
-      const dDot = Math.hypot((gx - cellX) * 24, (gy - cellY) * 22);
-      if (dDot < 5.2 && ((cellX + cellY) & 1) === 0) {
-        const dotA = smoothstep(5.2, 3.6, dDot);
-        col = mixRGB(col, creamLight, dotA * 0.9);
-      }
-      c.blendPixel(x, y, col[0], col[1], col[2], 0.96);
-    }
-  }
-  // Bandana collar band + cute side knot
-  c.drawTaperedCurve([418, 548], [512, 592], [606, 548], 13, 13, bandBase, bandShadow, 0.95, 28);
-  c.drawTaperedCurve([422, 544], [512, 586], [602, 544], 4.5, 4.5, bandLight, bandBase, 0.55, 24);
-  // Small bandana knot peeking on the right side of neck
-  c.drawWatercolorWash(604, 558, 12, 10, 0.3, bandBase, bandLight, bandShadow, 0.96, { featherPx: 2, opaque: true });
-  c.drawTaperedCurve([608, 560], [626, 578], [634, 598], 7.0, 2.5, bandBase, bandShadow, 0.92, 12);
-
-  // 6. Head (tilted ~7 degrees for maximum puppy charm!)
-  const tilt = -0.11;
-  const hx = 512;
-  const hy = 372;
-  const rotH = (dx: number, dy: number): [number, number] => [
-    hx + dx * Math.cos(tilt) - dy * Math.sin(tilt),
-    hy + dx * Math.sin(tilt) + dy * Math.cos(tilt),
+function drawGrassAndFlowers(c: WatercolorCanvas, rng: () => number) {
+  // Left flower stems
+  const stems: [Vec2, Vec2, Vec2][] = [
+    [[195, 790], [168, 690], [150, 610]],
+    [[215, 785], [218, 675], [225, 570]],
+    [[175, 795], [140, 735], [126, 680]],
+    [[820, 620], [835, 575], [848, 535]],
+    [[845, 625], [865, 590], [878, 558]],
   ];
+  for (const [p0, p1, p2] of stems) {
+    const pts = quadBezier(p0, p1, p2, 16);
+    c.drawStroke(pts, 3.2, 1.8, PAL.leafGreen, 0.85, 'multiply');
+    c.drawStroke(pts, 1.5, 0.9, PAL.sepiaSoft, 0.55, 'multiply');
+  }
 
-  // Floppy velvety ears with watercolor washes + cascading fur strands
-  const [leX, leY] = rotH(-192, 48);
-  const [reX, reY] = rotH(192, 48);
-  c.drawWatercolorWash(leX, leY, 74, 148, 0.28 + tilt, earBase, earLight, earShadow, 0.98, {
-    featherPx: 8,
-    wobbleAmp: 0.06,
-    seed: 1.4,
-    opaque: true,
-  });
-  c.drawWatercolorWash(reX, reY, 74, 148, -0.28 + tilt, earBase, earLight, earShadow, 0.98, {
-    featherPx: 8,
-    wobbleAmp: 0.06,
-    seed: 3.1,
-    opaque: true,
-  });
+  // Left & right daisies
+  drawDaisy(c, 150, 608, 1.05, false, 0.2);
+  drawDaisy(c, 225, 566, 0.95, false, 0.6);
+  drawDaisy(c, 126, 678, 0.82, true, 0.4);
+  drawDaisy(c, 345, 868, 0.92, false, 0.15); // bottom foreground daisy
+  drawDaisy(c, 848, 534, 0.72, false, 0.3);
+  drawDaisy(c, 878, 558, 0.78, true, 0.8);
 
-  // Silky wavy ear fur strands following the rotated ear ellipse contour
-  for (const side of [-1, 1]) {
-    const earAngle = side * -0.28;
-    const cosE = Math.cos(earAngle);
-    const sinE = Math.sin(earAngle);
-    for (let i = 0; i < 340; i++) {
-      const a = rng() * Math.PI * 2;
-      const rad = Math.pow(rng(), 0.55);
-      const lx = Math.cos(a) * rad * 72;
-      const ly = Math.sin(a) * rad * 144;
-      const dx = side * 192 + (lx * cosE - ly * sinE);
-      const dy = 48 + (lx * sinE + ly * cosE);
-      const [sx, sy] = rotH(dx, dy);
-      const wave = Math.sin(ly * 0.04) * 0.18 * side;
-      const ang = Math.PI * 0.5 - side * 0.22 + wave + (rng() - 0.5) * 0.2 + tilt;
-      const len = 18 + rng() * 18;
-      const isLight = rng() > 0.42;
-      const col0 = isLight ? earBase : earShadow;
-      const col1 = isLight ? earLight : earBase;
-      c.drawTaperedCurve(
-        [sx, sy],
-        [sx + Math.cos(ang) * len * 0.5 + side * 3, sy + Math.sin(ang) * len * 0.5],
-        [sx + Math.cos(ang) * len, sy + Math.sin(ang) * len],
-        2.6,
-        0.5,
-        col0,
-        col1,
-        0.42,
-        10
-      );
+  // Grass tufts on left, bottom, and right
+  const grassClusters: [number, number, number, number][] = [
+    [155, 795, 11, 1.0],
+    [205, 800, 9, 0.9],
+    [265, 865, 6, 0.65],
+    [605, 868, 5, 0.55],
+    [775, 875, 6, 0.6],
+    [895, 800, 9, 0.85],
+  ];
+  for (const [gx, gy, count, sc] of grassClusters) {
+    for (let i = 0; i < count; i++) {
+      const lean = (i / (count - 1) - 0.5) * 95 * sc + (rng() - 0.5) * 14;
+      const h = (55 + rng() * 55) * sc;
+      const p0: Vec2 = [gx + (rng() - 0.5) * 18, gy];
+      const p1: Vec2 = [p0[0] + lean * 0.45, gy - h * 0.55];
+      const p2: Vec2 = [p0[0] + lean, gy - h];
+      const pts = quadBezier(p0, p1, p2, 12);
+      c.drawStroke(pts, 4.5 * sc, 0.8, PAL.leafGreen, 0.78, 'multiply');
+      c.drawStroke(pts, 1.6 * sc, 0.5, PAL.leafDark, 0.55, 'multiply');
+    }
+  }
+}
+
+function drawWickerBasket(c: WatercolorCanvas) {
+  // Basket body silhouette
+  const basketPoly: Vec2[] = [
+    [620, 625], [918, 625], [900, 745], [860, 815], [750, 835], [645, 810], [622, 720],
+  ];
+  c.fillPoly(basketPoly, PAL.wickerLight, 0.94, { paperGranulation: 0.35 });
+
+  // Soft shadow inside & left side of basket
+  c.washBlob(690, 735, 95, 90, 0.1, PAL.wickerDark, 0.42, { edgeRing: 0.1, seed: 101 });
+  c.washBlob(765, 635, 130, 32, 0, PAL.wickerDark, 0.55, { edgeRing: 0.1, seed: 103 });
+
+  // Folded beige blanket draped over the left/front rim
+  const blanketPoly: Vec2[] = [
+    [630, 620], [720, 612], [825, 628], [840, 665], [790, 692], [735, 738], [692, 768], [640, 710],
+  ];
+  c.fillPoly(blanketPoly, PAL.blanket, 0.96, { paperGranulation: 0.4 });
+  c.washBlob(735, 650, 70, 32, -0.1, PAL.blanketShade, 0.45, { edgeRing: 0.15, seed: 109 });
+  c.drawStroke(quadBezier([640, 710], [678, 742], [692, 768], 14), 2.2, 1.6, PAL.sepiaSoft, 0.78, 'multiply');
+  c.drawStroke(quadBezier([692, 768], [745, 718], [835, 665], 18), 2.0, 1.6, PAL.sepiaSoft, 0.78, 'multiply');
+
+  // Woven wicker horizontal rows
+  for (let row = 0; row < 7; row++) {
+    const y = 655 + row * 24;
+    const xLeft = 632 + row * 4;
+    const xRight = 910 - row * 7;
+    const pts = quadBezier([xLeft, y], [(xLeft + xRight) * 0.5, y + 18], [xRight, y - 4], 20);
+    c.drawStroke(pts, 10, 9, row % 2 === 0 ? PAL.wickerMid : PAL.wickerLight, 0.65, 'multiply');
+    c.drawStroke(pts, 2.0, 1.6, PAL.sepiaInk, 0.65, 'multiply');
+
+    // Vertical weave ticks
+    for (let x = xLeft + 18; x < xRight - 14; x += 28) {
+      const t = (x - xLeft) / (xRight - xLeft);
+      const wy = y + Math.sin(t * Math.PI) * 10;
+      c.drawStroke([[x, wy - 7], [x + 2, wy + 8]], 2.2, 1.8, PAL.wickerDark, 0.65, 'multiply');
     }
   }
 
-  // Cranium & fluffy cheeks
-  const [crX, crY] = rotH(0, -16);
-  c.drawWatercolorWash(crX, crY, 192, 174, tilt, furBase, furLight, furShadow, 0.99, {
-    featherPx: 8,
-    wobbleAmp: 0.04,
-    seed: 5.1,
-    opaque: true,
-  });
-  const [lcX, lcY] = rotH(-94, 52);
-  const [rcX, rcY] = rotH(94, 52);
-  c.drawWatercolorWash(lcX, lcY, 110, 90, tilt, furBase, furLight, furShadow, 0.96, {
-    featherPx: 10,
-    wobbleAmp: 0.05,
-    opaque: true,
-  });
-  c.drawWatercolorWash(rcX, rcY, 110, 90, tilt, furBase, furLight, furShadow, 0.96, {
-    featherPx: 10,
-    wobbleAmp: 0.05,
-    opaque: true,
-  });
+  // Braided top rim
+  const rimPts = quadBezier([622, 622], [770, 646], [916, 620], 24);
+  c.drawStroke(rimPts, 14, 13, PAL.wickerMid, 0.85, 'normal');
+  c.drawStroke(rimPts, 2.2, 2.0, PAL.sepiaInk, 0.75, 'multiply');
 
-  // Cream blaze & expressive eyebrow spots
-  const [blX, blY] = rotH(0, -48);
-  c.drawWatercolorWash(blX, blY, 30, 76, tilt, creamBase, creamLight, creamShadow, 0.88, {
-    featherPx: 18,
-    wobbleAmp: 0.08,
-    opaque: true,
-  });
-  const [lbX, lbY] = rotH(-76, -86);
-  const [rbX, rbY] = rotH(76, -86);
-  c.drawWatercolorWash(lbX, lbY, 26, 15, -0.25 + tilt, creamBase, creamLight, furLight, 0.9, { featherPx: 8, opaque: true });
-  c.drawWatercolorWash(rbX, rbY, 26, 15, 0.25 + tilt, creamBase, creamLight, furLight, 0.9, { featherPx: 8, opaque: true });
+  // Braided handle on the right
+  const handlePts = cubicBezier([865, 632], [908, 562], [952, 565], [925, 648], 22);
+  c.drawStroke(handlePts, 16, 14, PAL.wickerLight, 0.92, 'normal');
+  c.drawStroke(handlePts, 10, 9, PAL.wickerMid, 0.55, 'multiply');
+  c.drawStroke(handlePts, 2.4, 2.2, PAL.sepiaInk, 0.78, 'multiply');
+}
 
-  // Soft silky flow-field fur strands across crown, forehead, and cheeks
-  for (let i = 0; i < 1350; i++) {
-    const a = rng() * Math.PI * 2;
-    const rad = Math.pow(rng(), 0.58) * 188;
-    const dx = Math.cos(a) * rad * 1.05;
-    const dy = Math.sin(a) * rad * 0.9 + 4;
-    if (Math.hypot(dx - -78, dy - -14) < 54 || Math.hypot(dx - 78, dy - -14) < 54) continue;
-    if (Math.hypot(dx, dy - 66) < 62) continue;
+function drawYarnAndLeaf(c: WatercolorCanvas) {
+  // Trailing teal yarn thread
+  const threadPts = cubicBezier([665, 842], [610, 868], [585, 860], [635, 882], 24);
+  c.drawStroke(threadPts, 5.0, 3.6, PAL.yarnTeal, 0.92, 'normal');
+  c.drawStroke(threadPts, 1.6, 1.2, PAL.yarnDark, 0.65, 'multiply');
 
-    const [sx, sy] = rotH(dx, dy);
-    // Gentle downward-and-outward silky flow around the cheeks rather than spiky radial quills
-    const flowX = dx * 0.75;
-    const flowY = dy < -40 ? dy * 0.5 - 20 : Math.abs(dx) * 0.35 + 45;
-    const outAngle = Math.atan2(flowY, flowX) + (rng() - 0.5) * 0.28 + tilt;
-    const len = 13 + rng() * 14;
-    const isBlaze = Math.abs(dx) < 28 && dy < 20;
-    const isLight = rng() > 0.35;
-    const col0 = isBlaze ? creamBase : isLight ? furBase : furShadow;
-    const col1 = isBlaze ? creamLight : isLight ? furLight : furBase;
-    c.drawTaperedCurve(
-      [sx, sy],
-      [sx + Math.cos(outAngle) * len * 0.5, sy + Math.sin(outAngle) * len * 0.5 + 2],
-      [sx + Math.cos(outAngle) * len, sy + Math.sin(outAngle) * len],
-      2.3,
-      0.55,
-      col0,
-      col1,
-      0.38,
-      10
+  // Yarn ball
+  const yx = 735, yy = 835, yr = 54;
+  c.fillEllipse(yx, yy, yr, yr * 0.96, 0, PAL.yarnTeal, 0.95, 1.2, 'normal');
+  c.washBlob(yx + 12, yy + 14, yr * 0.7, yr * 0.6, 0.2, PAL.yarnDark, 0.45, { edgeRing: 0.1, seed: 131 });
+  c.fillEllipse(yx - 16, yy - 18, 22, 16, -0.4, PAL.yarnLight, 0.55, 4.0, 'normal');
+
+  // Yarn wrap strands
+  const wraps: [Vec2, Vec2, Vec2][] = [
+    [[688, 815], [730, 845], [782, 815]],
+    [[686, 835], [735, 865], [786, 835]],
+    [[705, 790], [748, 832], [755, 882]],
+    [[725, 785], [710, 832], [728, 885]],
+    [[752, 790], [765, 835], [742, 884]],
+  ];
+  for (const [p0, p1, p2] of wraps) {
+    const pts = quadBezier(p0, p1, p2, 16);
+    c.drawStroke(pts, 2.6, 2.2, PAL.yarnDark, 0.65, 'multiply');
+  }
+  // Soft sepia outline around yarn ball
+  for (let i = 0; i < 24; i++) {
+    const a1 = (i / 24) * Math.PI * 2;
+    const a2 = ((i + 1) / 24) * Math.PI * 2;
+    c.drawStroke(
+      [[yx + Math.cos(a1) * yr, yy + Math.sin(a1) * yr * 0.96], [yx + Math.cos(a2) * yr, yy + Math.sin(a2) * yr * 0.96]],
+      2.2,
+      2.2,
+      PAL.sepiaInk,
+      0.72,
+      'multiply'
     );
   }
 
-  // Playful crown cowlick tufts
-  const [t1x, t1y] = rotH(-10, -186);
-  const [t2x, t2y] = rotH(8, -188);
-  const [t3x, t3y] = rotH(26, -180);
-  c.drawTaperedCurve([t1x, t1y + 12], [t1x - 10, t1y - 4], [t1x - 20, t1y - 16], 5.5, 0.5, furBase, furLight, 0.92, 12);
-  c.drawTaperedCurve([t2x, t2y + 12], [t2x + 4, t2y - 8], [t2x + 12, t2y - 22], 6.0, 0.5, furLight, creamLight, 0.92, 12);
-  c.drawTaperedCurve([t3x, t3y + 10], [t3x + 12, t3y - 2], [t3x + 24, t3y - 10], 4.8, 0.5, furBase, furLight, 0.88, 12);
+  // Orange maple leaf on the lower-right
+  const lx = 852, ly = 842;
+  const leafPts: Vec2[] = [
+    [lx - 38, ly + 8], [lx - 22, ly - 10], [lx - 34, ly - 32], [lx - 10, ly - 24],
+    [lx + 4, ly - 48], [lx + 16, ly - 24], [lx + 46, ly - 32], [lx + 30, ly - 6],
+    [lx + 48, ly + 10], [lx + 18, ly + 16], [lx + 8, ly + 36], [lx - 12, ly + 18],
+  ];
+  c.fillPoly(leafPts, PAL.mapleOrange, 0.94, { paperGranulation: 0.25 });
+  c.washBlob(lx + 8, ly + 8, 28, 22, 0.2, PAL.mapleDark, 0.42, { edgeRing: 0.12, seed: 149 });
+  // Leaf veins & stem
+  c.drawStroke([[lx - 52, ly + 28], [lx - 10, ly + 4], [lx + 4, ly - 42]], 2.8, 1.4, PAL.sepiaInk, 0.78, 'multiply');
+  c.drawStroke([[lx - 10, ly + 4], [lx + 40, ly - 26]], 1.8, 1.0, PAL.sepiaSoft, 0.65, 'multiply');
+  c.drawStroke([[lx - 10, ly + 4], [lx - 30, ly - 26]], 1.8, 1.0, PAL.sepiaSoft, 0.65, 'multiply');
+  c.drawStroke([[lx - 10, ly + 4], [lx + 40, ly + 8]], 1.6, 0.9, PAL.sepiaSoft, 0.65, 'multiply');
+}
 
-  // Cream muzzle & rosy blush
-  const [mzX, mzY] = rotH(0, 68);
-  c.drawWatercolorWash(mzX, mzY, 92, 68, tilt, creamBase, creamLight, creamShadow, 0.98, { featherPx: 12, opaque: true });
-  const [lmzX, lmzY] = rotH(-35, 62);
-  const [rmzX, rmzY] = rotH(35, 62);
-  c.drawWatercolorWash(lmzX, lmzY, 45, 36, tilt, creamLight, creamLight, creamShadow, 0.9, { featherPx: 9, opaque: true });
-  c.drawWatercolorWash(rmzX, rmzY, 45, 36, tilt, creamLight, creamLight, creamShadow, 0.9, { featherPx: 9, opaque: true });
+function drawPuppyBody(c: WatercolorCanvas, rng: () => number) {
+  // Tail on the left
+  const tailPts = cubicBezier([205, 795], [140, 825], [105, 810], [95, 785], 18);
+  c.drawStroke(tailPts, 34, 18, PAL.apricotLight, 0.95, 'normal');
+  c.drawStroke(tailPts, 20, 10, PAL.apricotMid, 0.45, 'multiply');
+  c.drawStroke(tailPts, 2.2, 1.2, PAL.sepiaSoft, 0.65, 'multiply');
 
-  const [lblX, lblY] = rotH(-114, 46);
-  const [rblX, rblY] = rotH(114, 46);
-  c.drawSoftCircle(lblX, lblY, 36, [0.98, 0.58, 0.54], 0.25, 0.88);
-  c.drawSoftCircle(rblX, rblY, 36, [0.98, 0.58, 0.54], 0.25, 0.88);
+  // Main sitting body
+  c.fillEllipse(455, 675, 165, 155, -0.08, PAL.creamFur, 0.98, 2.0, 'normal');
+  c.washBlob(390, 680, 115, 125, 0.1, PAL.apricotLight, 0.48, { edgeRing: 0.12, seed: 151 });
+  c.washBlob(520, 650, 95, 110, -0.1, PAL.apricotLight, 0.42, { edgeRing: 0.12, seed: 157 });
 
-  // 7. Deep soulful glossy puppy eyes (upper-lid cast shadow, radial iris fibers, dual catchlights!)
-  const drawSoulfulEye = (exOffset: number, eyOffset: number, side: number) => {
-    const [ex, ey] = rotH(exOffset, eyOffset);
-    // Warm socket shadow
-    c.drawSoftCircle(ex, ey + 3, 56, [0.46, 0.26, 0.13], 0.34, 0.65);
+  // Hind-left leg & paw
+  c.fillEllipse(355, 785, 68, 52, -0.15, PAL.creamFur, 0.98, 1.5, 'normal');
+  c.washBlob(340, 780, 50, 38, 0, PAL.apricotLight, 0.45, { edgeRing: 0.1, seed: 163 });
+  // Front-left leg & paw (grounded)
+  c.fillEllipse(495, 775, 55, 92, -0.05, PAL.creamFur, 0.98, 1.5, 'normal');
+  c.washBlob(495, 775, 42, 72, 0, PAL.apricotLight, 0.4, { edgeRing: 0.1, seed: 167 });
+  // Front-right paw (raised slightly near basket)
+  c.fillEllipse(618, 692, 54, 66, 0.22, PAL.creamFur, 0.98, 1.5, 'normal');
+  c.washBlob(622, 692, 42, 52, 0.2, PAL.apricotLight, 0.45, { edgeRing: 0.1, seed: 173 });
 
-    const eyeR = 46;
-    const x0 = Math.max(0, Math.floor(ex - eyeR - 4));
-    const x1 = Math.min(WIDTH - 1, Math.ceil(ex + eyeR + 4));
-    const y0 = Math.max(0, Math.floor(ey - eyeR - 4));
-    const y1 = Math.min(HEIGHT - 1, Math.ceil(ey + eyeR + 4));
+  // Hind-right paw peeking under raised paw with cute dark toe pads
+  c.fillEllipse(605, 815, 44, 32, 0.1, PAL.creamFur, 0.98, 1.5, 'normal');
+  c.fillEllipse(588, 822, 8, 6, -0.2, PAL.sepiaInk, 0.85, 0.8, 'normal');
+  c.fillEllipse(606, 826, 8, 6, 0.0, PAL.sepiaInk, 0.85, 0.8, 'normal');
+  c.fillEllipse(623, 820, 7, 5.5, 0.2, PAL.sepiaInk, 0.85, 0.8, 'normal');
+  c.fillEllipse(605, 807, 11, 8, 0.0, PAL.sepiaInk, 0.8, 0.8, 'normal');
 
-    for (let y = y0; y <= y1; y++) {
-      const dy = y - ey;
-      for (let x = x0; x <= x1; x++) {
-        const dx = x - ex;
-        const d = Math.hypot(dx, dy);
-        if (d > eyeR + 1.5) continue;
+  // Toe pad hints on grounded paws
+  c.fillEllipse(365, 825, 6, 4.5, 0, PAL.sepiaInk, 0.78, 0.8, 'normal');
+  c.fillEllipse(382, 826, 6, 4.5, 0, PAL.sepiaInk, 0.78, 0.8, 'normal');
+  c.drawStroke(quadBezier([478, 845], [482, 858], [484, 864], 8), 2.0, 1.4, PAL.sepiaInk, 0.7, 'multiply');
+  c.drawStroke(quadBezier([505, 846], [508, 860], [509, 866], 8), 2.0, 1.4, PAL.sepiaInk, 0.7, 'multiply');
 
-        const edgeA = clamp(eyeR + 0.6 - d, 0, 1);
-        const angle = Math.atan2(dy, dx);
-        const rNorm = d / eyeR;
-
-        // Radial iris fibers
-        const fiber =
-          0.5 +
-          0.5 *
-            Math.sin(angle * 28 + Math.sin(angle * 7) * 1.5) *
-            Math.cos(angle * 17 + rNorm * 4);
-        let col: RGB = [0.24, 0.11, 0.05];
-        if (rNorm < 0.56) {
-          // Deep glossy pupil
-          const pEdge = smoothstep(0.5, 0.56, rNorm);
-          col = mixRGB([0.03, 0.02, 0.02], [0.22, 0.1, 0.04], pEdge);
-        } else if (rNorm < 0.92) {
-          // Rich chestnut-amber iris with radial fibers & lower warm bounce glow
-          const baseIris: RGB = [0.36, 0.17, 0.07];
-          const warmAmber: RGB = [0.68, 0.39, 0.15];
-          const lowerGlow = clamp((dy / eyeR + 0.1) * 0.9, 0, 1) * (1 - Math.abs(dx / eyeR) * 0.5);
-          col = mixRGB(baseIris, warmAmber, clamp(fiber * 0.45 + lowerGlow * 0.6, 0, 1));
-        } else {
-          // Crisp dark limbal ring
-          col = [0.08, 0.04, 0.03];
-        }
-
-        // Upper-lid cast shadow (top ~28% of eye)
-        const lidY = -eyeR * 0.36 + (dx * dx) / (eyeR * 3.2);
-        if (dy < lidY) {
-          const sh = smoothstep(lidY, lidY - 16, dy);
-          col = mixRGB(col, [0.04, 0.02, 0.02], sh * 0.62);
-        }
-
-        c.blendPixel(x, y, col[0], col[1], col[2], edgeA);
-      }
-    }
-
-    // Dual curved catchlights + micro-sparkle
-    c.drawWatercolorWash(ex - 14, ey - 15, 13, 9.5, -0.45, [1, 1, 1], [1, 1, 1], [0.9, 0.95, 1.0], 0.98, {
-      featherPx: 1.8,
-      wobbleAmp: 0.02,
-      opaque: true,
-    });
-    c.drawSoftCircle(ex + 16, ey + 15, 6.0, [1, 1, 1], 0.92, 0.32, true);
-    c.drawSoftCircle(ex - 3, ey - 22, 3.2, [1, 1, 1], 0.8, 0.35, true);
-
-    // Crisp sepia-ink upper lash line + delicate outer lash flick
-    c.drawTaperedCurve(
-      [ex - eyeR * 0.95, ey - 8],
-      [ex, ey - eyeR * 1.08],
-      [ex + eyeR * 0.95, ey - 8],
-      2.6,
-      2.6,
-      inkSepia,
-      inkSepia,
-      0.85,
-      22
-    );
-    const lx0 = ex + side * eyeR * 0.88;
-    const ly0 = ey - 10;
-    c.drawTaperedCurve([lx0, ly0], [lx0 + side * 8, ly0 - 5], [lx0 + side * 14, ly0 - 11], 2.2, 0.4, inkSepia, inkSepia, 0.78, 10);
-  };
-
-  drawSoulfulEye(-78, -14, -1);
-  drawSoulfulEye(78, -14, 1);
-
-  // 8. Shiny button nose, ":3" ink smile & cute pink tongue
-  const [nx, ny] = rotH(0, 44);
-  c.drawWatercolorWash(nx, ny, 28, 20, tilt, [0.16, 0.1, 0.09], [0.29, 0.2, 0.18], [0.06, 0.04, 0.04], 1.0, {
-    featherPx: 2.2,
-    wobbleAmp: 0.03,
-    opaque: true,
-  });
-  c.drawWatercolorWash(nx - 7, ny - 7, 9, 4.5, -0.15 + tilt, [0.95, 0.93, 0.96], [1, 1, 1], [0.78, 0.78, 0.84], 0.8, {
-    featherPx: 1.5,
-    opaque: true,
-  });
-
-  const [tx, ty] = rotH(0, 92);
-  c.drawWatercolorWash(tx, ty, 18, 21, tilt, [0.96, 0.49, 0.55], [1.0, 0.72, 0.76], [0.8, 0.32, 0.4], 0.98, {
-    featherPx: 2.2,
-    opaque: true,
-  });
-  c.drawTaperedCurve(rotH(0, 80), rotH(0, 89), rotH(0, 99), 1.4, 0.8, [0.72, 0.28, 0.34], [0.72, 0.28, 0.34], 0.55, 10);
-  c.drawTaperedCurve(rotH(0, 62), rotH(0, 71), rotH(0, 78), 2.3, 2.0, inkSepia, inkSepia, 0.9, 12);
-  c.drawTaperedCurve(rotH(-36, 71), rotH(-18, 93), rotH(0, 78), 2.4, 2.0, inkSepia, inkSepia, 0.92, 16);
-  c.drawTaperedCurve(rotH(0, 78), rotH(18, 93), rotH(36, 71), 2.0, 2.4, inkSepia, inkSepia, 0.92, 16);
-
-  // 9. Cozy yarn ball prop resting by the puppy's left paw + trailing curled yarn
-  const yx = 248;
-  const yy = 838;
-  const yr = 48;
-  c.drawSoftCircle(yx + 8, yy + 36, 44, [0.45, 0.38, 0.3], 0.35, 0.75);
-  c.drawWatercolorWash(yx, yy, yr, yr, 0, [0.49, 0.74, 0.86], [0.74, 0.9, 0.97], [0.28, 0.5, 0.65], 0.98, {
-    featherPx: 3,
-    wobbleAmp: 0.02,
-    opaque: true,
-  });
-  for (let w = 0; w < 11; w++) {
-    const a = (w / 11) * Math.PI;
-    const p0: [number, number] = [yx + Math.cos(a) * (yr - 4), yy + Math.sin(a) * (yr - 4)];
-    const p2: [number, number] = [yx - Math.cos(a) * (yr - 4), yy - Math.sin(a) * (yr - 4)];
-    const p1: [number, number] = [yx + Math.sin(a) * 18, yy - Math.cos(a) * 18];
-    c.drawTaperedCurve(p0, p1, p2, 1.8, 1.8, [0.25, 0.45, 0.58], [0.78, 0.92, 0.98], 0.55, 16);
+  // Fluffy fur tuft strokes across chest and legs
+  for (let i = 0; i < 95; i++) {
+    const fx = 305 + rng() * 335;
+    const fy = 560 + rng() * 270;
+    const distCenter = Math.hypot((fx - 465) / 170, (fy - 695) / 145);
+    if (distCenter > 1.0) continue;
+    const len = 14 + rng() * 20;
+    const ang = Math.PI * 0.5 + (fx - 465) * 0.002 + (rng() - 0.5) * 0.35;
+    const p0: Vec2 = [fx, fy];
+    const p1: Vec2 = [fx + Math.cos(ang) * len * 0.5, fy + Math.sin(ang) * len * 0.5];
+    const p2: Vec2 = [fx + Math.cos(ang) * len, fy + Math.sin(ang) * len];
+    const col = rng() > 0.45 ? PAL.apricotMid : PAL.sepiaSoft;
+    c.drawStroke(quadBezier(p0, p1, p2, 8), 2.0, 0.6, col, 0.35 + rng() * 0.25, 'multiply');
   }
-  c.drawTaperedCurve([yx + 44, yy + 18], [yx + 92, yy + 48], [yx + 128, yy + 32], 2.2, 1.6, [0.38, 0.62, 0.76], [0.28, 0.5, 0.64], 0.85, 18);
+}
 
-  // 10. Soft curved watercolor grass blades, daisies & 4-wing golden butterfly
-  for (let i = 0; i < 150; i++) {
-    const gx = 75 + rng() * 874;
-    const gy = 865 + rng() * 115;
-    if (gx > 280 && gx < 740 && gy < 928) continue;
-    const lean = (rng() - 0.5) * 44;
-    const gh = 24 + rng() * 38;
-    const gCol: RGB = rng() > 0.45 ? [0.48, 0.74, 0.34] : [0.64, 0.86, 0.46];
-    c.drawTaperedCurve([gx, gy], [gx + lean * 0.25, gy - gh * 0.65], [gx + lean, gy - gh], 2.5, 0.35, [0.26, 0.48, 0.18], gCol, 0.72, 12);
+function drawBandana(c: WatercolorCanvas) {
+  // Main triangular red-orange bandana draped around neck
+  const bandanaPts: Vec2[] = [
+    [352, 488], [420, 528], [520, 530], [652, 466], [648, 535], [548, 646], [422, 595], [358, 532],
+  ];
+  c.fillPoly(bandanaPts, PAL.bandanaRed, 0.97, { paperGranulation: 0.2 });
+
+  // Soft folds & shading
+  c.washBlob(435, 560, 75, 42, 0.3, PAL.bandanaDark, 0.48, { edgeRing: 0.1, seed: 181 });
+  c.washBlob(575, 535, 65, 38, -0.3, PAL.bandanaHighlight, 0.42, { edgeRing: 0.08, seed: 191 });
+
+  // Knot & fluttering tails on the right
+  const tail1: Vec2[] = [[650, 472], [712, 452], [768, 468], [722, 495], [662, 492]];
+  const tail2: Vec2[] = [[652, 484], [698, 512], [715, 545], [676, 530], [648, 498]];
+  c.fillPoly(tail1, PAL.bandanaRed, 0.96, { paperGranulation: 0.2 });
+  c.fillPoly(tail2, PAL.bandanaRed, 0.94, { paperGranulation: 0.2 });
+  c.fillEllipse(654, 482, 16, 14, 0.2, PAL.bandanaDark, 0.88, 1.0, 'normal');
+
+  // Crisp white polka dots
+  const dots: Vec2[] = [
+    [388, 522], [418, 548], [452, 536], [488, 548], [526, 538], [562, 526], [600, 505],
+    [438, 578], [478, 588], [516, 576], [556, 565], [596, 548],
+    [492, 616], [536, 614], [568, 595], [542, 636],
+    [688, 472], [726, 474], [678, 512],
+  ];
+  for (const [dx, dy] of dots) {
+    c.fillEllipse(dx, dy, 4.4, 4.0, 0.2, [0.99, 0.97, 0.94], 0.92, 0.8, 'normal');
   }
 
-  const drawDaisy = (dx: number, dy: number, scale: number) => {
-    for (let p = 0; p < 8; p++) {
-      const ang = (p / 8) * Math.PI * 2 + 0.15;
-      c.drawWatercolorWash(
-        dx + Math.cos(ang) * 12 * scale,
-        dy + Math.sin(ang) * 12 * scale,
-        9.5 * scale,
-        5.2 * scale,
-        ang,
-        [0.99, 0.98, 0.95],
-        [1, 1, 1],
-        [0.85, 0.86, 0.9],
-        0.96,
-        { featherPx: 1.5, wobbleAmp: 0.04, opaque: true }
-      );
+  // Delicate sepia ink outline
+  c.drawStroke(quadBezier([354, 532], [435, 608], [548, 646], 18), 2.6, 2.2, PAL.sepiaInk, 0.82, 'multiply');
+  c.drawStroke(quadBezier([548, 646], [622, 575], [652, 485], 18), 2.2, 2.6, PAL.sepiaInk, 0.82, 'multiply');
+  c.drawStroke(quadBezier([654, 470], [715, 452], [768, 468], 14), 2.2, 1.8, PAL.sepiaInk, 0.78, 'multiply');
+  c.drawStroke(quadBezier([768, 468], [722, 495], [662, 492], 14), 1.8, 2.2, PAL.sepiaInk, 0.78, 'multiply');
+}
+
+function drawPuppyHead(c: WatercolorCanvas, rng: () => number) {
+  const center: Vec2 = [500, 355];
+  const tilt = -0.14; // Cute head tilt
+  const R = (p: Vec2): Vec2 => rotatePt(p, center, tilt);
+
+  // Floppy caramel ears (left & right)
+  const drawEar = (cx: number, cy: number, rx: number, ry: number, ang: number, flip: number) => {
+    const ec = R([cx, cy]);
+    c.fillEllipse(ec[0], ec[1], rx, ry, ang + tilt, PAL.caramelEar, 0.96, 2.0, 'normal');
+    c.washBlob(ec[0] + flip * 12, ec[1] + 28, rx * 0.85, ry * 0.75, ang + tilt, PAL.caramelDark, 0.45, { edgeRing: 0.12, seed: 211 });
+    // Wavy fur strands on ear
+    for (let i = 0; i < 24; i++) {
+      const ox = (rng() - 0.5) * rx * 1.4;
+      const oy = (rng() - 0.6) * ry * 1.3;
+      const p0: Vec2 = [ec[0] + ox, ec[1] + oy];
+      const p1: Vec2 = [p0[0] + flip * 8, p0[1] + 16];
+      const p2: Vec2 = [p0[0] + flip * 4, p0[1] + 30];
+      c.drawStroke(quadBezier(p0, p1, p2, 8), 2.2, 0.7, PAL.sepiaSoft, 0.5, 'multiply');
     }
-    c.drawSoftCircle(dx, dy, 6.5 * scale, [0.98, 0.8, 0.2], 1.0, 0.25);
   };
-  drawDaisy(165, 882, 1.25);
-  drawDaisy(215, 922, 0.9);
-  drawDaisy(825, 875, 1.25);
-  drawDaisy(776, 916, 0.9);
-  drawDaisy(870, 912, 0.8);
+  drawEar(285, 365, 68, 118, 0.28, -1);
+  drawEar(708, 362, 68, 118, -0.28, 1);
 
-  // Delicate 4-wing warm-gold butterfly in upper right
-  const bfx = 795;
-  const bfy = 205;
-  // Upper forewings
-  c.drawWatercolorWash(bfx - 14, bfy - 8, 16, 11, -0.55, [0.99, 0.78, 0.32], [1, 0.94, 0.62], [0.85, 0.5, 0.16], 0.92, {
-    featherPx: 2,
-    opaque: true,
-  });
-  c.drawWatercolorWash(bfx + 14, bfy - 6, 15, 10, 0.55, [0.99, 0.78, 0.32], [1, 0.94, 0.62], [0.85, 0.5, 0.16], 0.92, {
-    featherPx: 2,
-    opaque: true,
-  });
-  // Lower hindwings
-  c.drawWatercolorWash(bfx - 9, bfy + 7, 10, 8, -0.2, [0.98, 0.72, 0.28], [1, 0.9, 0.55], [0.82, 0.45, 0.15], 0.9, {
-    featherPx: 2,
-    opaque: true,
-  });
-  c.drawWatercolorWash(bfx + 9, bfy + 8, 10, 8, 0.2, [0.98, 0.72, 0.28], [1, 0.9, 0.55], [0.82, 0.45, 0.15], 0.9, {
-    featherPx: 2,
-    opaque: true,
-  });
-  // Body & tiny antennae
-  c.drawTaperedCurve([bfx, bfy - 8], [bfx, bfy + 2], [bfx, bfy + 12], 2.0, 1.2, inkSepia, inkSepia, 0.88, 8);
-  c.drawTaperedCurve([bfx - 1, bfy - 8], [bfx - 6, bfy - 16], [bfx - 10, bfy - 19], 0.9, 0.4, inkSepia, inkSepia, 0.75, 8);
-  c.drawTaperedCurve([bfx + 1, bfy - 8], [bfx + 6, bfy - 16], [bfx + 10, bfy - 19], 0.9, 0.4, inkSepia, inkSepia, 0.75, 8);
+  // Fluffy head base
+  c.fillEllipse(center[0], center[1], 178, 152, tilt, PAL.creamFur, 0.99, 2.5, 'normal');
+  c.washBlob(center[0] - 55, center[1] - 35, 110, 95, tilt, PAL.apricotLight, 0.46, { edgeRing: 0.1, seed: 223 });
+  c.washBlob(center[0] + 65, center[1] - 25, 105, 95, tilt, PAL.apricotLight, 0.46, { edgeRing: 0.1, seed: 227 });
 
-  // Subtle warm golden-hour rim glow on top of head
-  c.drawSoftCircle(468, 195, 145, [1.0, 0.95, 0.76], 0.13, 0.85, true);
+  // Soft muzzle puff
+  const muz = R([500, 422]);
+  c.fillEllipse(muz[0], muz[1], 88, 66, tilt, [0.99, 0.96, 0.90], 0.96, 2.5, 'normal');
 
-  return c;
+  // Fluffy crown & cheek fur tufts
+  for (let i = 0; i < 110; i++) {
+    const a = (i / 110) * Math.PI * 2 + (rng() - 0.5) * 0.1;
+    const rad = 148 + (rng() - 0.5) * 28;
+    const p0: Vec2 = [center[0] + Math.cos(a) * rad * 1.08, center[1] + Math.sin(a) * rad * 0.9];
+    const p2: Vec2 = [center[0] + Math.cos(a) * (rad + 24) * 1.08, center[1] + Math.sin(a) * (rad + 24) * 0.9];
+    const p1: Vec2 = [(p0[0] + p2[0]) * 0.5 + (rng() - 0.5) * 8, (p0[1] + p2[1]) * 0.5 + (rng() - 0.5) * 8];
+    c.drawStroke(quadBezier(p0, p1, p2, 8), 2.2, 0.5, PAL.sepiaSoft, 0.48, 'multiply');
+  }
+
+  // Big glossy dark eyes with crisp white catchlights
+  const drawEye = (ex: number, ey: number) => {
+    const ep = R([ex, ey]);
+    c.fillEllipse(ep[0], ep[1], 29, 31, tilt, [0.06, 0.04, 0.03], 0.98, 1.0, 'normal');
+    // Subtle warm-brown iris rim
+    c.fillEllipse(ep[0] + 4, ep[1] + 5, 19, 20, tilt, [0.24, 0.13, 0.07], 0.45, 2.0, 'normal');
+    // Main upper-left catchlight + secondary lower-right catchlight
+    c.fillEllipse(ep[0] - 9, ep[1] - 10, 7.5, 6.5, -0.3, [1, 1, 1], 0.98, 0.6, 'normal');
+    c.fillEllipse(ep[0] + 9, ep[1] + 9, 3.2, 3.0, 0, [1, 1, 1], 0.85, 0.5, 'normal');
+  };
+  drawEye(402, 355);
+  drawEye(595, 355);
+
+  // Small shiny black nose
+  const np = R([500, 412]);
+  c.fillEllipse(np[0], np[1], 26, 18, tilt, [0.08, 0.07, 0.07], 0.98, 1.0, 'normal');
+  c.fillEllipse(np[0] - 7, np[1] - 6, 9, 4.5, tilt - 0.15, [0.95, 0.96, 0.98], 0.85, 0.8, 'normal');
+
+  // Happy smile & pink tongue
+  const mp = R([500, 444]);
+  c.fillEllipse(mp[0], mp[1] + 14, 18, 16, tilt, PAL.tonguePink, 0.96, 1.0, 'normal');
+  c.drawStroke([R([500, 444]), R([500, 464])], 2.0, 1.2, PAL.tongueDark, 0.75, 'multiply');
+  c.drawStroke(quadBezier(R([465, 440]), R([485, 456]), R([500, 434]), 10), 2.8, 2.2, PAL.sepiaInk, 0.88, 'multiply');
+  c.drawStroke(quadBezier(R([500, 434]), R([515, 456]), R([535, 440]), 10), 2.2, 2.8, PAL.sepiaInk, 0.88, 'multiply');
 }
 
 function main() {
+  const rng = createRng(20261206);
+  const canvas = new WatercolorCanvas(WIDTH, HEIGHT);
+
+  drawBackgroundWashes(canvas, rng);
+  drawGrassAndFlowers(canvas, rng);
+  drawWickerBasket(canvas);
+  drawPuppyBody(canvas, rng);
+  drawBandana(canvas);
+  drawPuppyHead(canvas, rng);
+  drawYarnAndLeaf(canvas);
+
   const outPath = process.env.ENTRY_OUT || '/output/entry.png';
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  const canvas = drawCutePuppy();
-  const png = encodePngRGB(canvas);
+  const png = canvas.toPNG();
   fs.writeFileSync(outPath, png);
   console.log(`Wrote ${png.length} bytes to ${outPath}`);
 }
