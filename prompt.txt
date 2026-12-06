@@ -23,6 +23,12 @@ PLAYBOOK [JUDGED PRODUCT / DASHBOARD]:
 - ZERO external http:// or https:// URLs in HTML attributes, CSS, or JS imports.
 - Keep `dashboard/` source under 55-64 KB (smaller `dossier.json` wins tie-breaks) and capture 3-4 crisp local Playwright screenshots (800-1440px) without committing temp scripts.
 
+PLAYBOOK [PROCEDURAL ART / IMAGE (PURE NODE 22, NO EXTERNAL LIBS)]:
+- ZERO third-party image libraries exist in the sandbox (`node:22-slim`). Write pure TypeScript/Node 22 (`node:fs`, `node:zlib`, `Float32Array`) rendering a crisp 1024x1024 PNG (<= 1 MiB) to `/output/entry.png` (support `process.env.ENTRY_OUT` for local testing).
+- Use a warm hand-painted **watercolor-on-cold-press-paper** aesthetic (subtle paper grain, soft pigment washes & blooms, crisp ink-and-wash fur linework, thousands of tapered flow-field fur strands breaking every silhouette—NEVER blurry pillow-shaded ovals).
+- Render deep glossy eyes with upper-lid cast shadow, radial iris fibers, and dual curved catchlights; include rich cozy storytelling props (e.g. polka-dot bandana, woven basket, yarn ball, wildflowers/daisies) and warm lighting.
+- Test locally to `/tmp/puppy-test.png`, visually inspect or verify pixel/size bounds, and revise `main.ts` across >= 2 turns so craft & charm are unmistakable.
+
 IMPORTANT REQUIREMENTS FOR MAKE.FUN VERIFICATION & QUALITY:
 1. Audit `../kit/RULES.txt` against `starter/` before coding: check for precision issues (use exact BigInt if required), edge cases, tie-breakers, and anti-duplicate rules.
 2. Do NOT stop at the first passing baseline: compare your score against `../kit/baselines/` (when present), optimize your algorithm/UI over at least 2-3 revision turns, and run `grade-local` twice consecutively to verify 100% deterministic output.
