@@ -664,11 +664,9 @@ function drawCutePuppy(): WatercolorCanvas {
       c.blendPixel(x, y, col[0], col[1], col[2], 0.96);
     }
   }
-  // Bandana collar band + crisp V-bib ink outline + cute side knot
+  // Bandana collar band + cute side knot
   c.drawTaperedCurve([418, 548], [512, 592], [606, 548], 13, 13, bandBase, bandShadow, 0.95, 28);
   c.drawTaperedCurve([422, 544], [512, 586], [602, 544], 4.5, 4.5, bandLight, bandBase, 0.55, 24);
-  c.drawTaperedCurve([422, 562], [462, 618], [512, 658], 1.7, 1.5, inkSepia, inkSepia, 0.52, 20, 0.25);
-  c.drawTaperedCurve([602, 562], [562, 618], [512, 658], 1.7, 1.5, inkSepia, inkSepia, 0.52, 20, 0.25);
   // Small bandana knot peeking on the right side of neck
   c.drawWatercolorWash(604, 558, 12, 10, 0.3, bandBase, bandLight, bandShadow, 0.96, { featherPx: 2, opaque: true });
   c.drawTaperedCurve([608, 560], [626, 578], [634, 598], 7.0, 2.5, bandBase, bandShadow, 0.92, 12);
